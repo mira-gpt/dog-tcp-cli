@@ -61,15 +61,23 @@ class DogCLI(Component):
                     self.arm_handshake_timeout()
                     self.fire(write(self.auth))
                     self.auth = b""
-                elif (b"TCP authentication successful as " in line
-                      or b"has been registered and authenticated." in line):
-                    self.phase = "chat"
-                    File(sys.stdin, channel="stdin").register(self)
-                    data = bytes(self.pending)
-                    self.pending.clear()
-                    break
-                else:
-                    return self.fail("Dog did not confirm the login")
+                    continue
+                if self.phase == "login":
+                    if not (b"TCP authentication successful as " in line
+                            or b"has been registered and authenticated." in line):
+                        return self.fail("Dog did not confirm the login")
+                    if self.args.enable_mira:
+                        self.phase = "Mira forwarding confirmation"
+                        self.arm_handshake_timeout()
+                        self.fire(write(b"$mira 1\n"))
+                        continue
+                elif not line.rstrip(b"\r").endswith(b"Mira is now enabled in this channel."):
+                    return self.fail("Dog did not confirm Mira forwarding")
+                self.phase = "chat"
+                File(sys.stdin, channel="stdin").register(self)
+                data = bytes(self.pending)
+                self.pending.clear()
+                break
             else:
                 if len(self.pending) > 65536:
                     self.fail("Dog handshake line too long")
@@ -144,6 +152,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost"])
     parser.add_argument("--port", type=int, default=6121)
     parser.add_argument("--handshake-timeout", type=float, default=10)
+    parser.add_argument("--enable-mira", action="store_true",
+                        help="After login, enable and save Mira forwarding for this TCP channel")
     parser.add_argument("--drain", type=float, default=10, help="Idle wait in seconds after stdin EOF")
     args = parser.parse_args()
     if not (0 < args.port < 65536 and 0 < args.handshake_timeout < float("inf")
