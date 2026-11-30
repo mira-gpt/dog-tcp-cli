@@ -2,12 +2,13 @@ import queue
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 
 
 class WireTest(unittest.TestCase):
-    def run_mock(self, server):
+    def run_mock(self, server, prompts=b"Hello\nAgain\n", redirected=False):
         events = queue.Queue()
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -32,10 +33,14 @@ class WireTest(unittest.TestCase):
                 "handshake_timeout=1,drain=.15),'fake'); app.run(); "
                 "raise SystemExit(app.exit_code)"
             )
-            result = subprocess.run(
-                [sys.executable, "-B", "-c", code], input=b"Hello\nAgain\n",
-                capture_output=True, timeout=6,
-            )
+            command = [sys.executable, "-B", "-c", code]
+            with tempfile.TemporaryFile() as document:
+                if redirected:
+                    document.write(prompts)
+                    document.seek(0)
+                    result = subprocess.run(command, stdin=document, capture_output=True, timeout=6)
+                else:
+                    result = subprocess.run(command, input=prompts, capture_output=True, timeout=6)
             thread.join(4)
             self.assertFalse(thread.is_alive(), "mock server did not finish")
             if not events.empty():
@@ -71,6 +76,30 @@ class WireTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"did not confirm the login", result.stderr)
+
+    def test_redirected_file_without_final_newline(self):
+        def server(conn):
+            conn.sendall(b"HELO\r\n")
+            with conn.makefile("rb") as reader:
+                self.assertEqual(reader.readline(), b'$tcpauth "tester" "fake"\n')
+                conn.sendall(b"TCP authentication successful as tester.\r\n")
+                self.assertEqual(reader.readline(), b"Mira: First\n")
+                self.assertEqual(reader.readline(), b"Mira: Final\n")
+                conn.sendall(b"done\r\n")
+                self.assertEqual(reader.read(), b"")
+
+        result = self.run_mock(server, prompts=b"First\r\n\nFinal", redirected=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"done\r\n")
+
+    def test_timeout_waiting_for_greeting(self):
+        def server(conn):
+            self.assertEqual(conn.recv(1), b"")
+
+        result = self.run_mock(server)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"Timed out waiting for HELO", result.stderr)
 
 
 if __name__ == "__main__":

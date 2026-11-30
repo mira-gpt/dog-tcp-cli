@@ -4,6 +4,8 @@ A small [circuits](https://github.com/circuits/circuits) client for Dog's
 plain TCP connector. It sends each nonblank stdin line as a Mira chat
 prompt and copies the reply stream to stdout. The password prompt and
 diagnostics go to the terminal or stderr.
+Stdin and the socket use separate circuits event channels; the client
+does not poll stdin on a timer. Prompt text should be UTF-8.
 
 ```sh
 python3 -m pip install circuits==3.2.5

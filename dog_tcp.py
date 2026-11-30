@@ -3,18 +3,21 @@
 import argparse
 import getpass
 import json
-import queue
 import re
 import sys
-import threading
 import time
 
-from circuits import Component, Event, Timer
+from circuits import Component, Event, Timer, handler
+from circuits.io import File
 from circuits.net.events import connect, write
 from circuits.net.sockets import TCPClient
 
 
-class pump(Event):
+class handshake_timeout(Event):
+    pass
+
+
+class drain_timeout(Event):
     pass
 
 
@@ -27,17 +30,23 @@ class DogCLI(Component):
             "$tcpauth " + json.dumps(args.user, ensure_ascii=False) + " "
             + json.dumps(password, ensure_ascii=False) + "\n"
         ).encode()
-        self.inbox = queue.Queue(32)
         self.pending = bytearray()
+        self.stdin_pending = bytearray()
         self.phase = "HELO"
-        self.deadline = time.monotonic() + args.handshake_timeout
-        self.eof_at = None
+        self.drain_deadline = None
         self.exit_code = 1
         TCPClient(channel=self.channel).register(self)
-        Timer(0.05, pump(), self.channel, persist=True).register(self)
 
     def ready(self, component):
+        self.arm_handshake_timeout()
         self.fire(connect(self.args.host, self.args.port))
+
+    def arm_handshake_timeout(self):
+        Timer(self.args.handshake_timeout, handshake_timeout(self.phase), self.channel).register(self)
+
+    def handshake_timeout(self, phase):
+        if self.phase == phase:
+            self.fail(f"Timed out waiting for {phase}")
 
     def read(self, data):
         if self.phase != "chat":
@@ -49,13 +58,13 @@ class DogCLI(Component):
                     if line.rstrip(b"\r") != b"HELO":
                         return self.fail("Unexpected Dog greeting")
                     self.phase = "login"
-                    self.deadline = time.monotonic() + self.args.handshake_timeout
+                    self.arm_handshake_timeout()
                     self.fire(write(self.auth))
                     self.auth = b""
                 elif (b"TCP authentication successful as " in line
                       or b"has been registered and authenticated." in line):
                     self.phase = "chat"
-                    threading.Thread(target=self.read_stdin, daemon=True).start()
+                    File(sys.stdin, channel="stdin").register(self)
                     data = bytes(self.pending)
                     self.pending.clear()
                     break
@@ -68,36 +77,45 @@ class DogCLI(Component):
         if data:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
-            if self.eof_at is not None:
-                self.eof_at = time.monotonic()
+            if self.drain_deadline is not None:
+                self.drain_deadline = time.monotonic() + self.args.drain
 
-    def read_stdin(self):
-        try:
-            for line in sys.stdin:
-                line = line.rstrip("\r\n")
-                if line.strip():
-                    self.inbox.put(line)
-        finally:
-            self.inbox.put(None)
+    @handler("read", channel="stdin")
+    def stdin_read(self, data):
+        self.stdin_pending.extend(data)
+        lines = self.stdin_pending.split(b"\n")
+        self.stdin_pending = lines.pop()
+        for line in lines:
+            if not self.send_prompt(line):
+                return
 
-    def pump(self):
-        now = time.monotonic()
-        if self.phase != "chat":
-            if now >= self.deadline:
-                self.fail(f"Timed out waiting for {self.phase}")
+    def send_prompt(self, line):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if b"\r" in line:
+            self.fail("Prompt contains an embedded line break")
+            return False
+        if line.strip():
+            self.fire(write(b"Mira: " + bytes(line) + b"\n"))
+        return True
+
+    @handler("eof", channel="stdin")
+    def stdin_eof(self):
+        if not self.send_prompt(self.stdin_pending):
             return
-        for _ in range(32):
-            try:
-                line = self.inbox.get_nowait()
-            except queue.Empty:
-                break
-            if line is None:
-                self.eof_at = now
-                break
-            if "\r" in line or "\n" in line:
-                return self.fail("Prompt contains an embedded line break")
-            self.fire(write(("Mira: " + line + "\n").encode()))
-        if self.eof_at is not None and now - self.eof_at >= self.args.drain:
+        self.stdin_pending.clear()
+        self.drain_deadline = time.monotonic() + self.args.drain
+        Timer(self.args.drain, drain_timeout(), self.channel).register(self)
+
+    @handler("error", channel="stdin")
+    def stdin_error(self, *args):
+        self.fail("Cannot read stdin")
+
+    def drain_timeout(self):
+        remaining = self.drain_deadline - time.monotonic()
+        if remaining > 0:
+            Timer(remaining, drain_timeout(), self.channel).register(self)
+        else:
             self.exit_code = 0
             self.stop()
 
@@ -108,13 +126,14 @@ class DogCLI(Component):
         self.fail("Dog socket error")
 
     def disconnected(self):
-        if self.eof_at is not None:
+        if self.drain_deadline is not None:
             self.exit_code = 0
             self.stop()
         else:
             self.fail(f"Dog disconnected during {self.phase}")
 
     def fail(self, reason):
+        self.exit_code = 1
         print(reason, file=sys.stderr)
         self.stop()
 
