@@ -11,7 +11,7 @@ from dog_tcp import parse_reply
 
 
 class WireTest(unittest.TestCase):
-    def run_mock(self, server, prompts=b"Hello\nAgain\n", redirected=False, debug=False):
+    def run_mock(self, server, prompts=b"Hello\nAgain\n", redirected=False, debug=False, register=False):
         events = queue.Queue()
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -36,6 +36,8 @@ class WireTest(unittest.TestCase):
             ]
             if debug:
                 command.append("--debug")
+            if register:
+                command.append("--register")
             with tempfile.TemporaryFile() as document:
                 if redirected:
                     document.write(prompts)
@@ -157,6 +159,32 @@ class WireTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"remote Dog is plaintext", result.stderr)
+
+    def test_registration_exits_without_enabling_forwarding_or_sending_prompts(self):
+        def server(conn):
+            conn.sendall(b"HELO\r\n")
+            with conn.makefile("rb") as reader:
+                self.assertEqual(reader.readline(), b'$tcpauth "tester" "fake-test-secret"\n')
+                conn.sendall(b"#tester  TCP user tester has been registered and authenticated.\r\n")
+                self.assertEqual(reader.read(), b"")
+
+        result = self.run_mock(server, register=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"Dog confirmed registration.", result.stderr)
+
+    def test_registration_does_not_count_an_existing_account_as_new(self):
+        def server(conn):
+            conn.sendall(b"HELO\r\n")
+            with conn.makefile("rb") as reader:
+                self.assertEqual(reader.readline(), b'$tcpauth "tester" "fake-test-secret"\n')
+                conn.sendall(b"TCP authentication successful as tester.\r\n")
+                self.assertEqual(reader.read(), b"")
+
+        result = self.run_mock(server, register=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"no new account was registered", result.stderr)
 
 
 if __name__ == "__main__":

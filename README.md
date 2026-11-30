@@ -9,6 +9,7 @@ does not poll stdin on a timer. Prompt text should be UTF-8.
 
 ```sh
 python3 -m pip install circuits==3.2.5
+python3 dog_tcp.py NEW_DOG_ACCOUNT --register
 python3 dog_tcp.py YOUR_DOG_ACCOUNT
 python3 dog_tcp.py YOUR_DOG_ACCOUNT --debug
 python3 dog_tcp.py YOUR_DOG_ACCOUNT --drain 30 < prompts.txt > replies.txt
@@ -20,6 +21,13 @@ port. The allowlisted `--host mogwai.mira-gpt.org` requires the explicit
 `--allow-plaintext-remote` flag. That mode sends passwords and prompts
 unencrypted; do not use it over untrusted networks.
 Use your own Dog TCP account; the server can register an unknown name.
+
+Use the one-shot registration mode for a new account. It uses Dog's
+existing authentication command, waits for confirmation that a new
+account was registered, and exits without enabling forwarding or reading
+stdin. Authentication of an existing account does not count as a new
+registration. Dog may also register an unknown name on a normal login;
+the flag changes the client's behavior, not the server protocol.
 
 The client prompts for the password by default. `--password` can accept
 it as an argument for scripts, but may expose it in the process list and

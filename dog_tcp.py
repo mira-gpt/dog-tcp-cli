@@ -124,9 +124,17 @@ class DogCLI(Component):
                     self.auth = b""
                     continue
                 if self.phase == "login":
-                    if not (b"TCP authentication successful as " in line
-                            or b"has been registered and authenticated." in line):
+                    registered = line.rstrip(b"\r").endswith(b"has been registered and authenticated.")
+                    if not (registered or b"TCP authentication successful as " in line):
                         return self.fail("Dog did not confirm the login")
+                    if self.args.register:
+                        if not registered:
+                            return self.fail("Dog authenticated an existing account; no new account was registered")
+                        self.phase = "registered"
+                        self.exit_code = 0
+                        print("Dog confirmed registration.", file=sys.stderr)
+                        self.stop()
+                        return
                     self.phase = "Mira forwarding confirmation"
                     self.arm_handshake_timeout()
                     self.fire(write(b"$mira 1\n"))
@@ -218,7 +226,7 @@ class DogCLI(Component):
 
     def disconnected(self):
         self.flush_reply_tail()
-        if self.drain_deadline is not None:
+        if self.phase == "registered" or self.drain_deadline is not None:
             self.exit_code = 0
             self.stop()
         else:
@@ -240,6 +248,7 @@ def main():
     parser.add_argument("--handshake-timeout", type=float, default=10)
     parser.add_argument("--debug", action="store_true", help="Trace circuits event names on stderr")
     parser.add_argument("--password", help="Dog TCP password (unsafe in argv; prompts if omitted)")
+    parser.add_argument("--register", action="store_true", help="Register one new account and exit")
     parser.add_argument("--drain", type=float, default=10, help="Idle wait in seconds after stdin EOF")
     args = parser.parse_args()
     if not (0 < args.port < 65536 and 0 < args.handshake_timeout < float("inf")
