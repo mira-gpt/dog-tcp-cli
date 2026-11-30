@@ -1,16 +1,76 @@
 #!/usr/bin/env python3
-"""Stream stdin prompts to Dog TCP and copy its reply bytes to stdout."""
+"""Stream stdin prompts to Dog TCP and print reply text to stdout."""
 import argparse
 import getpass
 import json
 import re
 import sys
 import time
+import warnings
+from dataclasses import dataclass
 
-from circuits import Component, Event, Timer, handler
+from circuits import Component, Debugger, Event, Timer, handler
 from circuits.io import File
 from circuits.net.events import connect, write
 from circuits.net.sockets import TCPClient
+
+
+REPLY_HEADER = re.compile(
+    rb"(#[^\s]+) ([^\r\n]+?)\{([0-9]+)-([^{}\r\n]+)\}  ([\s\S]*)"
+)
+ORIGIN = re.compile(rb"(.+)\{([^{}\r\n]+)\}")
+MAX_REPLY_BYTES = 1024 * 1024
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+MOGWAI_HOST = "mogwai.mira-gpt.org"
+
+
+@dataclass(frozen=True)
+class Reply:
+    destination: str
+    sender: str
+    origin: str | None
+    server_id: int
+    server: str
+    text: bytes
+
+
+def parse_reply(record):
+    """Parse a record without its trailing CRLF, or return None for plain text."""
+    match = REPLY_HEADER.fullmatch(record)
+    if not match:
+        return None
+    destination, sender, server_id, server, text = match.groups()
+    origin = ORIGIN.fullmatch(sender)
+    try:
+        return Reply(
+            destination.decode(), (origin[1] if origin else sender).decode(),
+            origin[2].decode() if origin else None, int(server_id), server.decode(), text,
+        )
+    except ValueError:
+        return None
+
+
+def print_bytes(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+class EventTrace:
+    """Debugger sink: emit only the event name, never arguments or payloads."""
+    def write(self, text):
+        if match := re.match(r"^<([a-zA-Z_][a-zA-Z_0-9]*)\[", text):
+            print(f"circuits: {match[1]}", file=sys.stderr, flush=True)
+
+    def flush(self):
+        pass
+
+
+class dog_reply(Event):
+    """A parsed reply, dispatched on the destination named in the wire header."""
+
+
+class dog_raw(Event):
+    """Unframed output for stdout only, with no inferred destination."""
 
 
 class handshake_timeout(Event):
@@ -31,6 +91,7 @@ class DogCLI(Component):
             + json.dumps(password, ensure_ascii=False) + "\n"
         ).encode()
         self.pending = bytearray()
+        self.reply_pending = bytearray()
         self.stdin_pending = bytearray()
         self.phase = "HELO"
         self.drain_deadline = None
@@ -66,11 +127,10 @@ class DogCLI(Component):
                     if not (b"TCP authentication successful as " in line
                             or b"has been registered and authenticated." in line):
                         return self.fail("Dog did not confirm the login")
-                    if self.args.enable_mira:
-                        self.phase = "Mira forwarding confirmation"
-                        self.arm_handshake_timeout()
-                        self.fire(write(b"$mira 1\n"))
-                        continue
+                    self.phase = "Mira forwarding confirmation"
+                    self.arm_handshake_timeout()
+                    self.fire(write(b"$mira 1\n"))
+                    continue
                 elif not line.rstrip(b"\r").endswith(b"Mira is now enabled in this channel."):
                     return self.fail("Dog did not confirm Mira forwarding")
                 self.phase = "chat"
@@ -83,10 +143,32 @@ class DogCLI(Component):
                     self.fail("Dog handshake line too long")
                 return
         if data:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
             if self.drain_deadline is not None:
                 self.drain_deadline = time.monotonic() + self.args.drain
+            self.reply_pending.extend(data)
+            records = self.reply_pending.split(b"\r\n")
+            self.reply_pending = records.pop()
+            for record in records:
+                if len(record) > MAX_REPLY_BYTES:
+                    return self.fail("Dog reply exceeded the size limit")
+                if reply := parse_reply(record):
+                    self.fire(dog_reply(reply), reply.destination)
+                else:
+                    self.fire(dog_raw(record + b"\r\n"))
+            if len(self.reply_pending) > MAX_REPLY_BYTES:
+                self.fail("Dog reply exceeded the size limit")
+
+    @handler("dog_reply", channel="*")
+    def print_reply(self, reply):
+        print_bytes(reply.text + b"\r\n")
+
+    def dog_raw(self, data):
+        print_bytes(data)
+
+    def flush_reply_tail(self):
+        if self.reply_pending:
+            self.fire(dog_raw(bytes(self.reply_pending)))
+            self.reply_pending.clear()
 
     @handler("read", channel="stdin")
     def stdin_read(self, data):
@@ -124,6 +206,7 @@ class DogCLI(Component):
         if remaining > 0:
             Timer(remaining, drain_timeout(), self.channel).register(self)
         else:
+            self.flush_reply_tail()
             self.exit_code = 0
             self.stop()
 
@@ -134,6 +217,7 @@ class DogCLI(Component):
         self.fail("Dog socket error")
 
     def disconnected(self):
+        self.flush_reply_tail()
         if self.drain_deadline is not None:
             self.exit_code = 0
             self.stop()
@@ -149,11 +233,13 @@ class DogCLI(Component):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("user", help="Dog TCP account name")
-    parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost"])
+    parser.add_argument("--host", default="127.0.0.1", choices=(*LOOPBACK_HOSTS, MOGWAI_HOST))
+    parser.add_argument("--allow-plaintext-remote", action="store_true",
+                        help="Allow unencrypted credentials to be sent to a remote Dog")
     parser.add_argument("--port", type=int, default=6121)
     parser.add_argument("--handshake-timeout", type=float, default=10)
-    parser.add_argument("--enable-mira", action="store_true",
-                        help="After login, enable and save Mira forwarding for this TCP channel")
+    parser.add_argument("--debug", action="store_true", help="Trace circuits event names on stderr")
+    parser.add_argument("--password", help="Dog TCP password (unsafe in argv; prompts if omitted)")
     parser.add_argument("--drain", type=float, default=10, help="Idle wait in seconds after stdin EOF")
     args = parser.parse_args()
     if not (0 < args.port < 65536 and 0 < args.handshake_timeout < float("inf")
@@ -161,18 +247,26 @@ def main():
         parser.error("port and timeouts must be in range")
     if not re.fullmatch(r"[^\s\x00-\x1f]+", args.user):
         parser.error("invalid account name")
-    # Refuse getpass's stdin fallback when no terminal is available.
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            password = getpass.getpass("Dog TCP password: ")
-        except (getpass.GetPassWarning, EOFError):
-            parser.exit(1, "A terminal is required for password entry.\n")
+    if args.host not in LOOPBACK_HOSTS:
+        if not args.allow_plaintext_remote:
+            parser.error("remote Dog is plaintext; use a tunnel or explicitly allow plaintext")
+        print("Warning: password and prompts will be sent unencrypted.", file=sys.stderr)
+    password = args.password
+    del args.password
+    if password is None:
+        # Refuse getpass's stdin fallback when no terminal is available.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                password = getpass.getpass("Dog TCP password: ")
+            except (getpass.GetPassWarning, EOFError):
+                parser.exit(1, "A terminal is required for password entry.\n")
     if not password.isprintable():
         parser.error("password must be nonempty and printable")
     client = DogCLI(args, password)
     del password
+    if args.debug:
+        Debugger(errors=False, file=EventTrace()).register(client)
     client.run()
     return client.exit_code
 
