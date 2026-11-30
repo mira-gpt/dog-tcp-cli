@@ -37,6 +37,9 @@ stderr without arguments, passwords, or message bodies.
 After Dog confirms login, the client sends `$mira 1` on the same socket.
 This saves Mira forwarding for that TCP channel. The client waits for
 Dog's English confirmation before reading stdin.
+Lines starting with `$` are sent as Dog commands without the `Mira:` prefix.
+Ordinary lines still go to Mira. Dog checks command permissions against the
+logged-in account.
 
 Parsed replies emit a `dog_reply` event on the destination from the Dog
 header (for example `#tester` or `#-`). The event carries a `Reply` with

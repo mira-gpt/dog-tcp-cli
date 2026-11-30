@@ -194,7 +194,8 @@ class DogCLI(Component):
             self.fail("Prompt contains an embedded line break")
             return False
         if line.strip():
-            self.fire(write(b"Mira: " + bytes(line) + b"\n"))
+            prefix = b"" if line.startswith(b"$") else b"Mira: "
+            self.fire(write(prefix + bytes(line) + b"\n"))
         return True
 
     @handler("eof", channel="stdin")

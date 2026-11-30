@@ -62,12 +62,13 @@ class WireTest(unittest.TestCase):
                 self.assertEqual(reader.readline(), b"$mira 1\n")
                 conn.sendall(b"Mira is now enabled in this channel.\r\n")
                 self.assertEqual(reader.readline(), b"Mira: Hello\n")
+                self.assertEqual(reader.readline(), b"$ping\n")
                 self.assertEqual(reader.readline(), b"Mira: Again\n")
                 conn.sendall(b"#tester Mira{tcp}{8-tcp}  first line\nseco")
                 conn.sendall(b"nd line\r\nunframed\r\n#- Mira{tcp}{8-tcp}  next reply\r\n")
                 self.assertEqual(reader.read(), b"")
 
-        result = self.run_mock(server)
+        result = self.run_mock(server, prompts=b"Hello\n$ping\nAgain\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"first line\nsecond line\r\nunframed\r\nnext reply\r\n")
 
